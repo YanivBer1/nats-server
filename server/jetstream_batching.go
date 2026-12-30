@@ -813,21 +813,23 @@ func checkMsgHeadersPreClusteredProposal(
 
 			// The subject is already written to in this batch, we can't allow
 			// expected checks since they would be incorrect.
-			if _, ok := diff.inflight[seqSubj]; ok {
+			// seqSubj may be a wildcard filter, so match it against the subjects
+			// written earlier in this batch instead of only comparing exact keys.
+			if subjectMapCollides(diff.inflight, seqSubj) {
 				err := errors.New("last sequence by subject mismatch")
 				return hdr, msg, 0, NewJSStreamWrongLastSequenceConstantError(), err
 			}
 
 			// If the subject is already in process, block as otherwise we could have
 			// multiple messages inflight with the same subject.
-			if _, found := mset.expectedPerSubjectInProcess[seqSubj]; found {
+			if subjectMapCollides(mset.expectedPerSubjectInProcess, seqSubj) {
 				err := errors.New("last sequence by subject mismatch")
 				return hdr, msg, 0, NewJSStreamWrongLastSequenceConstantError(), err
 			}
 
 			// If the subject is already in process but without expected headers, block as we would have
 			// multiple messages inflight with the same subject.
-			if _, ok := mset.inflight[seqSubj]; ok {
+			if subjectMapCollides(mset.inflight, seqSubj) {
 				err := errors.New("last sequence by subject mismatch")
 				return hdr, msg, 0, NewJSStreamWrongLastSequenceConstantError(), err
 			}
@@ -1153,4 +1155,30 @@ func commitSingleMsg(
 		mset.srv.RateLimitWarnf("%s", lerr.Error())
 	}
 	return nil
+}
+
+// subjectMapCollides reports whether any subject key in m collides with subj.
+// Either side may contain wildcards, so an exact lookup is not enough when
+// subj is a filter such as "events.order1.*".
+func subjectMapCollides[V any](m map[string]V, subj string) bool {
+	if len(m) == 0 {
+		return false
+	}
+	if _, ok := m[subj]; ok {
+		return true
+	}
+	if !subjectHasWildcard(subj) {
+		for k := range m {
+			if subjectHasWildcard(k) && SubjectsCollide(k, subj) {
+				return true
+			}
+		}
+		return false
+	}
+	for k := range m {
+		if SubjectsCollide(k, subj) {
+			return true
+		}
+	}
+	return false
 }

@@ -6366,3 +6366,63 @@ func TestJetStreamAtomicBatchPublishTraceOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestJetStreamAtomicBatchPublishExpectedPerSubjectWildcard(t *testing.T) {
+	c := createJetStreamClusterExplicit(t, "R3S", 3)
+	defer c.shutdown()
+
+	nc, _ := jsClientConnect(t, c.randomServer())
+	defer nc.Close()
+
+	_, err := jsStreamCreate(t, nc, &StreamConfig{
+		Name:               "DCB",
+		Subjects:           []string{"events.>"},
+		Storage:            FileStorage,
+		Replicas:           3,
+		AllowAtomicPublish: true,
+	})
+	require_NoError(t, err)
+
+	batch := func(id, s1, s2 string, hdr map[string]string) JSPubAckResponse {
+		m := nats.NewMsg(s1)
+		m.Header.Set("Nats-Batch-Id", id)
+		m.Header.Set("Nats-Batch-Sequence", "1")
+		require_NoError(t, nc.PublishMsg(m))
+		m = nats.NewMsg(s2)
+		for k, v := range hdr {
+			m.Header.Set(k, v)
+		}
+		m.Header.Set("Nats-Batch-Id", id)
+		m.Header.Set("Nats-Batch-Sequence", "2")
+		m.Header.Set("Nats-Batch-Commit", "1")
+		rmsg, err := nc.RequestMsg(m, 2*time.Second)
+		require_NoError(t, err)
+		var ack JSPubAckResponse
+		require_NoError(t, json.Unmarshal(rmsg.Data, &ack))
+		return ack
+	}
+
+	// Exact subject check still rejects a subject written earlier in the same batch.
+	ack := batch("occ-exact", "events.ctrl.a", "events.ctrl.a", map[string]string{
+		JSExpectedLastSubjSeqSubj: "events.ctrl.a",
+		JSExpectedLastSubjSeq:     "0",
+	})
+	require_NotNil(t, ack.Error)
+	require_Error(t, ack.Error, NewJSStreamWrongLastSequenceConstantError())
+
+	// A wildcard filter must see a matching subject written earlier in the same batch.
+	ack = batch("occ-wild", "events.order1.created", "events.order1.paid", map[string]string{
+		JSExpectedLastSubjSeqSubj: "events.order1.*",
+		JSExpectedLastSubjSeq:     "0",
+	})
+	require_NotNil(t, ack.Error)
+	require_Error(t, ack.Error, NewJSStreamWrongLastSequenceConstantError())
+
+	// A wildcard filter that does not match the earlier subject is still accepted.
+	ack = batch("occ-other", "events.order2.created", "events.order3.paid", map[string]string{
+		JSExpectedLastSubjSeqSubj: "events.order3.*",
+		JSExpectedLastSubjSeq:     "0",
+	})
+	require_True(t, ack.Error == nil)
+	require_Equal(t, ack.BatchSize, 2)
+}
